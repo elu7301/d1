@@ -116,12 +116,12 @@ def read_sales(database, dataset_id):
     return data
 
 
-def initialize(path, source_csv):
+def initialize(path, source_file):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as database:
         database.execute("PRAGMA journal_mode = WAL")
         database.executescript(SCHEMA)
         # Реальный набор импортируется один раз. Файл-источник не изменяется.
         if not database.execute("SELECT id FROM datasets LIMIT 1").fetchone():
-            insert_dataset(database, load_sales(source_csv), "Walmart M5 · CA_1 · 3 товара",
+            insert_dataset(database, load_sales(source_file), "Walmart M5 · CA_1 · 3 товара",
                            "Walmart M5, Zenodo 10.5281/zenodo.10203108", "USD")

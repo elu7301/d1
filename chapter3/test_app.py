@@ -1,12 +1,11 @@
 """Интеграционные проверки Flask и SQLite на настоящем наборе M5.
 
-Временная база изолирована от рабочей. Исходный CSV только читается.
+Временная база изолирована от рабочей. Исходный Excel только читается.
 Запуск: python -m unittest chapter3.test_app -v
 """
 
 from datetime import timedelta
-from io import BytesIO, StringIO
-import csv
+from io import BytesIO
 import hashlib
 import json
 from pathlib import Path
@@ -20,11 +19,13 @@ import pandas as pd
 
 from chapter3.app import create_app
 from common.data import load_sales
+from common.excel import MIME, excel_bytes, read_table
+from openpyxl import load_workbook
 from common.forecasting import evaluate_models, forecast_sales
 
 
 PROJECT = Path(__file__).resolve().parent.parent
-SOURCE = PROJECT / "data" / "m5_sales.csv"
+SOURCE = PROJECT / "data" / "m5_sales.xlsx"
 
 
 class ApplicationTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class ApplicationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.folder = tempfile.TemporaryDirectory(prefix="diplom_app_test_")
         cls.database = Path(cls.folder.name) / "test.sqlite3"
-        cls.config = {"TESTING": True, "DATABASE": str(cls.database), "SOURCE_CSV": str(SOURCE)}
+        cls.config = {"TESTING": True, "DATABASE": str(cls.database), "SOURCE_XLSX": str(SOURCE)}
         cls.app = create_app(cls.config)
         cls.client = cls.app.test_client()
         cls.token = cls.app.config["CSRF_TOKEN"]
@@ -92,7 +93,7 @@ class ApplicationTests(unittest.TestCase):
     def test_upload_same_real_content_is_deduplicated(self):
         before = self.snapshot()
         response = self.client.post("/api/datasets", data={
-            "file": (BytesIO(SOURCE.read_bytes()), "m5_copy.csv"),
+            "file": (BytesIO(SOURCE.read_bytes()), "m5_copy.xlsx"),
             "name": "Повторная загрузка M5", "currency": "USD",
         }, headers=self.headers(), content_type="multipart/form-data")
         self.assertIn(response.status_code, [200, 201], response.get_data(as_text=True))
@@ -101,11 +102,11 @@ class ApplicationTests(unittest.TestCase):
 
     def test_invalid_upload_is_atomic(self):
         before = self.snapshot()
-        real = pd.read_csv(SOURCE, dtype={"sku": "string"})
-        duplicate = pd.concat([real, real.iloc[:1]]).to_csv(index=False).encode()
+        real = load_sales(SOURCE)
+        duplicate = excel_bytes(pd.concat([real, real.iloc[:1]]).to_dict("records"), "Продажи")
         for content in [b"date,sku,sales\nwrong,A,-1\n", duplicate]:
             response = self.client.post("/api/datasets", data={
-                "file": (BytesIO(content), "invalid.csv"), "name": "Неверная таблица", "currency": "USD",
+                "file": (BytesIO(content), "invalid.xlsx"), "name": "Неверная таблица", "currency": "USD",
             }, headers=self.headers(), content_type="multipart/form-data")
             self.assert_api_error(response, 400)
             self.assertEqual(self.snapshot(), before)
@@ -131,7 +132,7 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.put(f"/api/scenarios/{scenario_id}", json={
             "name": "Исправленная альтернатива", "demand_change_pct": -20,
         }, headers=self.headers())
-        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.status_code, 200, response.data[:200])
         updated = response.get_json()["scenario"]
         self.assertEqual(updated["name"], "Исправленная альтернатива")
         compared = self.client.post(f"/api/runs/{self.run_id}/compare", json={
@@ -173,21 +174,21 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.post(f"/api/runs/{self.run_id}/sensitivity", json={
             "scenario_id": self.baseline_id, "demand_changes": [-20, 0, 20],
         }, headers=self.headers())
-        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.status_code, 200, response.data[:200])
         self.assertEqual(len(response.get_json()["points"]), 3)
         json.dumps(response.get_json(), allow_nan=False)
         self.assertEqual(self.snapshot(), before)
 
-    def test_csv_exports_download_saved_results(self):
-        for kind in ["comparison", "forecast", "daily"]:
+    def test_excel_exports_download_saved_results(self):
+        for kind in ["comparison", "forecast", "daily", "quality"]:
             response = self.client.get(f"/api/runs/{self.run_id}/export", query_string={
                 "kind": kind, "scenario_id": self.baseline_id,
             })
-            self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-            self.assertIn("text/csv", response.content_type)
+            self.assertEqual(response.status_code, 200, response.data[:200])
+            self.assertIn(MIME, response.content_type)
+            self.assertIn(".xlsx", response.headers["Content-Disposition"])
             self.assertIn("attachment", response.headers.get("Content-Disposition", ""))
-            reader = csv.DictReader(StringIO(response.data.decode("utf-8-sig")))
-            rows = list(reader)
+            rows = read_table(BytesIO(response.data)).to_dict("records")
             self.assertTrue(rows)
             if kind in ["forecast", "daily"]:
                 self.assertEqual(len(rows), 84)
@@ -247,8 +248,8 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.get(f"/api/runs/{self.run_id}/export", query_string={
             "kind": "comparison", "scenario_ids": f"{self.baseline_id},{chosen['id']}",
         })
-        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-        rows = list(csv.DictReader(StringIO(response.data.decode("utf-8-sig"))))
+        self.assertEqual(response.status_code, 200, response.data[:200])
+        rows = read_table(BytesIO(response.data)).to_dict("records")
         self.assertEqual(len(rows), 2)
         exported_ids = {int(row["scenario_id"]) for row in rows}
         self.assertEqual(exported_ids, {self.baseline_id, chosen["id"]})
@@ -263,6 +264,104 @@ class ApplicationTests(unittest.TestCase):
             "kind": "comparison", "scenario_ids": f"{self.baseline_id},{foreign_id}",
         })
         self.assert_api_error(forbidden, 400)
+
+
+    def test_sales_template_has_headers_and_no_invented_records(self):
+        response = self.client.get("/api/datasets/template")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(MIME, response.content_type)
+        table = read_table(BytesIO(response.data))
+        self.assertTrue(table.empty)
+        self.assertTrue({"date", "sku", "sales", "price"}.issubset(table.columns))
+        book = load_workbook(BytesIO(response.data))
+        self.assertIn("Пояснения", book.sheetnames)
+        book.close()
+
+    def test_russian_headers_and_optional_calendar_can_be_imported(self):
+        real = load_sales(SOURCE)
+        real = real[real["date"] >= real["date"].max().to_pydatetime() - timedelta(days=89)]
+        content = excel_bytes(real.to_dict("records"), "Продажи", ["date", "sku", "sales", "price"])
+        response = self.client.post("/api/datasets", data={
+            "file": (BytesIO(content), "sales.xlsx"), "name": "Реальные продажи без календаря", "currency": "EUR",
+        }, headers=self.headers(), content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 201, response.data[:200])
+        self.assertEqual(response.get_json()["dataset"]["rows"], 270)
+        preview = self.client.get(f"/api/datasets/{response.get_json()['dataset']['id']}/preview").get_json()
+        self.assertTrue(all(row["snap"] == 0 and row["event"] == 0 for row in preview["rows"]))
+
+    def test_wrong_file_type_damaged_workbook_and_formulas_are_rejected_atomically(self):
+        before = self.snapshot()
+        book = load_workbook(SOURCE)
+        book.worksheets[0]["D2"] = "=1+1"
+        content = BytesIO(); book.save(content); book.close()
+        for raw, filename in [(b"date,sku", "sales.csv"), (b"not an Excel file", "sales.xlsx"), (content.getvalue(), "formula.xlsx")]:
+            response = self.client.post("/api/datasets", data={
+                "file": (BytesIO(raw), filename), "name": "Ошибочная загрузка", "currency": "USD",
+            }, headers=self.headers(), content_type="multipart/form-data")
+            self.assert_api_error(response, 400)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_calendar_template_round_trip_and_plan(self):
+        response = self.client.get("/api/calendar/template", query_string={"dataset_id": self.dataset_id, "horizon": 7})
+        self.assertEqual(response.status_code, 200)
+        table = read_table(BytesIO(response.data))
+        self.assertEqual(len(table), 7)
+        self.assertEqual(table.iloc[0]["date"].strftime("%Y-%m-%d"), "2016-05-23")
+        parsed = self.client.post("/api/calendar/preview", data={"file": (BytesIO(response.data), "calendar.xlsx")},
+                                  headers=self.headers(), content_type="multipart/form-data")
+        self.assertEqual(parsed.status_code, 200, parsed.data[:200])
+        calendar = parsed.get_json()["calendar"]
+        self.assertEqual(len(calendar), 7)
+        created = self.client.post("/api/runs", json={"dataset_id": self.dataset_id, "model": "mean7", "horizon": 7,
+                                   "name": "План с календарём Excel", "future_calendar": calendar}, headers=self.headers())
+        self.assertEqual(created.status_code, 201, created.data[:200])
+        self.assertEqual(created.get_json()["run"]["future_calendar"], calendar)
+
+    def test_invalid_excel_calendars_and_template_parameters(self):
+        before = self.snapshot()
+        for rows in [[{"date": "2016-05-23", "snap": 2, "event": 0}],
+                     [{"date": "2016-05-23", "snap": 0, "event": 0}] * 2,
+                     [{"date": "wrong", "snap": 0, "event": 0}]]:
+            # Неверная дата записывается как текст напрямую, чтобы проверить чтение.
+            content = excel_bytes([{**row, "date": "2016-05-23"} for row in rows], "Календарь")
+            if rows[0]["date"] == "wrong":
+                book = load_workbook(BytesIO(content)); book.active["A2"] = "wrong"
+                stream = BytesIO(); book.save(stream); content = stream.getvalue(); book.close()
+            response = self.client.post("/api/calendar/preview", data={"file": (BytesIO(content), "calendar.xlsx")},
+                                        headers=self.headers(), content_type="multipart/form-data")
+            self.assert_api_error(response, 400)
+        for horizon in [0, 57, "wrong"]:
+            self.assert_api_error(self.client.get("/api/calendar/template", query_string={"dataset_id": self.dataset_id, "horizon": horizon}), 400)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_quality_excel_preserves_saved_scores(self):
+        run = self.client.get(f"/api/runs/{self.run_id}").get_json()["run"]
+        response = self.client.get(f"/api/runs/{self.run_id}/export?kind=quality")
+        table = read_table(BytesIO(response.data))
+        self.assertEqual(len(table), len(run["metrics"]) + len(run["rolling_metrics"]))
+        expected = sorted(row["WAPE_percent"] for row in run["rolling_metrics"])
+        actual = sorted(table.loc[table["window"] == "Все периоды вместе", "WAPE_percent"])
+        np.testing.assert_allclose(actual, expected)
+
+    def test_exported_user_names_are_text_not_excel_formulas(self):
+        scenario = self.create_scenario("=1+1")
+        response = self.client.get(f"/api/runs/{self.run_id}/export", query_string={"kind": "comparison", "scenario_ids": scenario["id"]})
+        book = load_workbook(BytesIO(response.data), data_only=False)
+        cells = [cell for row in book.worksheets[0] for cell in row]
+        self.assertTrue(any(cell.value == "=1+1" and cell.data_type == "s" for cell in cells))
+        self.assertFalse(any(cell.data_type == "f" for cell in cells))
+        book.close()
+
+    def test_forecast_excel_contains_dates_and_numeric_values(self):
+        response = self.client.get(f"/api/runs/{self.run_id}/export?kind=forecast")
+        book = load_workbook(BytesIO(response.data))
+        sheet = book.worksheets[0]
+        self.assertEqual(sheet.freeze_panes, "A2")
+        headers = {cell.value: cell.column for cell in sheet[1]}
+        self.assertTrue(sheet.cell(2, headers["Дата"]).is_date)
+        self.assertIsInstance(sheet.cell(2, headers["План продаж, ед."]).value, (float, int))
+        self.assertEqual(sheet.max_row, 85)
+        book.close()
 
 
 class ForecastAdapterTests(unittest.TestCase):

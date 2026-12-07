@@ -15,7 +15,7 @@ class ProjectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         project = Path(__file__).resolve().parent.parent
-        cls.data = load_sales(project / "data" / "m5_sales.csv")
+        cls.data = load_sales(project / "data" / "m5_sales.xlsx")
 
     def test_future_actuals_and_prices_do_not_change_forecast(self):
         first, _, _ = compare_models(self.data)

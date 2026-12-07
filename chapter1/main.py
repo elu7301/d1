@@ -11,8 +11,8 @@ from chapter1.forecast import compare_models
 def main():
     project = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=project / "data" / "m5_sales.csv",
-                        help="CSV с ежедневными продажами одного магазина")
+    parser.add_argument("--data", type=Path, default=project / "data" / "m5_sales.xlsx",
+                        help="Excel с ежедневными продажами одного магазина")
     parser.add_argument("--horizon", type=int, default=28, help="Дней в проверочном периоде")
     parser.add_argument("--plots", action="store_true", help="Открыть графики на экране")
     args = parser.parse_args()
